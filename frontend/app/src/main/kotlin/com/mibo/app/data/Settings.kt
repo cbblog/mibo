@@ -401,7 +401,7 @@ class Settings(context: Context) {
     var videoQuality by mutableStateOf(VideoQuality.fromKey(sp.getString("video_quality", null)))
         private set
 
-    /** 前台监测新帖：应用在前台时每 20 秒检测一次关注流，有新微博时刷新按钮发光提醒。默认关。 */
+    /** 前台监测新帖：应用在前台时按 [monitorIntervalSeconds] 检测关注流，有新微博时自动刷新。默认关。 */
     var monitorNewPosts by mutableStateOf(sp.getBoolean("monitor_new_posts", false))
 
     /** 逆序浏览：开启后首页时间线刷新不回顶，停在上次读到的位置，新微博按时间从旧到新接着读。默认关。 */
@@ -713,12 +713,14 @@ class Settings(context: Context) {
         sp.edit().putBoolean("reverse_browse", value).apply()
     }
 
-    /** 监测新帖的检测间隔（秒）：前台时每隔该秒数轻查一次关注流，默认 20。 */
-    var monitorIntervalSeconds by mutableStateOf(sp.getInt("monitor_interval_seconds", 20))
+    /** 监测新帖的检测间隔（秒）：前台时每隔该秒数轻查一次关注流，默认 20，范围 1..3600。 */
+    var monitorIntervalSeconds by mutableStateOf(
+        coerceMonitorIntervalSeconds(sp.getInt("monitor_interval_seconds", 20)),
+    )
         private set
 
     fun applyMonitorIntervalSeconds(value: Int) {
-        val coerced = value.coerceIn(5, 3600)
+        val coerced = coerceMonitorIntervalSeconds(value)
         monitorIntervalSeconds = coerced
         sp.edit().putInt("monitor_interval_seconds", coerced).apply()
     }

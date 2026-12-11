@@ -453,12 +453,14 @@ private fun LazyListScope.feedSettingsItems(
                 Column(Modifier.weight(1f)) {
                     Text("监测间隔")
                     Text(
-                        "监测新帖的检测间隔，单位秒（5–3600），默认 20",
+                        "监测新帖的检测间隔，单位秒（1–3600），默认 20",
                         fontSize = 13.sp,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                     )
                 }
-                var monitorIntervalText by remember {
+                // 以已保存的值为键：失焦提交后被收进 1..3600 的值要立刻反映回输入框，
+                // 输入过程中设置值不变，不会打断正在打的字。
+                var monitorIntervalText by remember(App.settings.monitorIntervalSeconds) {
                     mutableStateOf(App.settings.monitorIntervalSeconds.toString())
                 }
                 TextField(

@@ -1,6 +1,8 @@
 package com.mibo.app.screen
 
 import com.mibo.app.data.FeedPage
+import com.mibo.app.data.Status
+import com.mibo.app.data.User
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -117,4 +119,35 @@ class FeedStoreRefreshTest {
         assertFalse(store.refreshing)
         assertTrue(store.loaded)
     }
+
+    @Test
+    fun refreshWithPrefetchedPageSkipsTheLoader() = runBlocking {
+        // 监测新帖检测时已经拉到了关注流第一页，自动刷新直接用那一页落表，
+        // 不能再发第二次相同请求（间隔设到 1 秒时尤其要紧）。
+        var calls = 0
+        val store = FeedStore("test") { _, _ ->
+            calls++
+            FeedPage(listOf(status("1")), null)
+        }
+        store.loadInitial()
+        assertTrue(calls == 1)
+        val generationBefore = store.generation
+
+        store.refresh(FeedPage(listOf(status("2"), status("1")), "cursor-2"))
+
+        assertTrue("预取页刷新不该再调 loader", calls == 1)
+        assertTrue(store.items.map { it.id } == listOf("2", "1"))
+        assertTrue(store.sinceId == "cursor-2")
+        assertTrue(store.generation > generationBefore)
+        assertFalse(store.refreshing)
+    }
+
+    private fun status(id: String) = Status(
+        id = id,
+        mid = id,
+        textHtml = "第 $id 条",
+        createdAt = "",
+        source = "",
+        user = User(id = "123", name = "测试", avatar = ""),
+    )
 }

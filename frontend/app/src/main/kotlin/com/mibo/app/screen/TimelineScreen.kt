@@ -68,6 +68,8 @@ import com.mibo.app.ui.components.LoadingState
 import com.mibo.app.ui.components.StatusCard
 import com.mibo.app.ui.components.navBottomPadding
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import top.yukonga.miuix.kmp.basic.HorizontalDivider
 import top.yukonga.miuix.kmp.basic.PullToRefresh
 import top.yukonga.miuix.kmp.basic.Text
@@ -394,13 +396,18 @@ class FeedStore(
         gaps.removeAll { it.beforeStatusId in removedIds }
     }
 
-    suspend fun refresh() {
+    /**
+     * 刷新第一页。[prefetchedPage] 是调用方刚刚已经拉到的同一条流的第一页（监测新帖
+     * 检测时顺手拉的那份）：直接用它落表，省掉紧接着的第二次相同请求，间隔设到 1 秒时
+     * 尤其要紧。逆序浏览要顺游标补拉多页，不走这份预取页。
+     */
+    suspend fun refresh(prefetchedPage: FeedPage? = null) {
         // 已经有一次刷新在跑：它的 finally 会把 refreshing 降下来，这里直接跟它收尾。
         if (refreshing) return
         refreshing = true
         val startedAt = System.currentTimeMillis()
         try {
-            lock.withLock { fetch(force = true) }
+            lock.withLock { fetch(force = true, prefetchedPage = prefetchedPage) }
             // 刷新头只在观察到 isRefreshing 变化时才收尾。列表为空或命中缓存时取数
             // 瞬间返回，true→false 落在同一帧里，界面根本看不到中间那一跳，头就永远停在
             // 「刷新中」。这里给标志一个最短可见时间，保证至少有一帧读到 true。
@@ -411,7 +418,7 @@ class FeedStore(
         }
     }
 
-    private suspend fun fetch(force: Boolean) {
+    private suspend fun fetch(force: Boolean, prefetchedPage: FeedPage? = null) {
         fetching = true
         error = null
         try {
@@ -420,7 +427,7 @@ class FeedStore(
                 fetchReverse(previousHeadId, force)
                 return
             }
-            val page = loader(null, force)
+            val page = prefetchedPage ?: loader(null, force)
             val followedIds = followedIdsOrNull()
             val known = HashSet<String>()
             val unique = page.items.filter { !isStatusDeleted(it.id) && it.user?.id !in App.blockedAuthorIds && it.id !in App.blockedStatusIds && !it.isKeywordBlocked() && !isFollowedOrSuppressed(it, followedIds) && known.add(it.id) }
@@ -699,8 +706,6 @@ fun TimelineScreen(
     emptyTexts: List<String>,
     followStore: FeedStore,
     recommendStore: FeedStore,
-    /** 监测自动刷新的覆盖页之一：停在特别关注页时也跟关注页一样回顶刷新。 */
-    specialStore: FeedStore? = null,
     topInset: Dp,
     onScrollOffset: (Float) -> Unit,
     slotKeys: List<String> = stores.indices.map { it.toString() },
@@ -746,7 +751,6 @@ fun TimelineScreen(
         }
     }
     val currentFollowStore by rememberUpdatedState(followStore)
-    val currentSpecialStore by rememberUpdatedState(specialStore)
     val currentStores by rememberUpdatedState(stores)
     DisposableEffect(stores, listStates, pagerState.currentPage) {
         val bindings = ArrayList<Pair<FeedStore, ScrollAnchorController>>()
@@ -845,7 +849,9 @@ fun TimelineScreen(
                 // indicator with the hoisted refreshing flag, so raising it shows the same pull
                 // the finger would do while the list stays put.
                 // 逆序浏览时不滑回顶：刷新完由 generation 的观察者落到未读起点。
-                listState?.glideToTop()
+                // 回顶被手指打断也不能连累这个收集协程：它一退出，后面的回顶刷新事件
+                // 就再没人接了（监测新帖旧实现「用一次就失效」正是这一类问题）。
+                listState?.glideToTopSafely()
             }
             store.refresh()
         }
@@ -855,23 +861,11 @@ fun TimelineScreen(
             // 只回顶不刷新：逆序浏览时悬浮钮变「回到顶部」，滑回列表起点（第 0 条），
             // 不触发刷新——逆序读法下刷新会把人送去未读起点，回顶是单独的动作。
             val page = pagerState.currentPage
-            listStates.getOrNull(page)?.glideToTop()
+            listStates.getOrNull(page)?.glideToTopSafely()
         }
     }
-    LaunchedEffect(Unit) {
-        App.friendsTopEvents.collect {
-            // 自动刷新只针对关注页与特别关注页：当前页正是这两条流之一才回顶刷新，
-            // 在推荐等页面时直接忽略。
-            val page = pagerState.currentPage
-            val store = currentStores.getOrNull(page) ?: return@collect
-            if (store !== currentFollowStore && store !== currentSpecialStore) return@collect
-            // 逆序浏览与监测自动刷新互斥（同 Share）：开了逆序就停在原地按顺序读，
-            // 监测到新帖也不回顶刷新，等用户自己下拉。
-            if (store.reverseActive) return@collect
-            listStates.getOrNull(page)?.glideToTop()
-            store.refresh()
-        }
-    }
+    // 「监测新帖」的自动刷新不在这里收事件了：主壳的监测循环直接刷新当前流，
+    // 省掉 SharedFlow 无收集者 / 缓冲满时丢事件、收集协程被打断后永久失效的问题。
     LaunchedEffect(Unit) {
         App.followEvents.collect { currentFollowStore.refresh() }
     }
@@ -1074,7 +1068,7 @@ private fun TimelinePage(
                         if (target >= 0) listState.scrollToItem(target)
                     }
                 } else {
-                    listState.glideToTop()
+                    listState.glideToTopSafely()
                 }
             }
             memory.seen = true
@@ -1243,6 +1237,24 @@ private fun TimelinePage(
                 }
             }
         }
+    }
+}
+
+/**
+ * 回顶，但不让回顶的失败连累调用方协程。
+ *
+ * [glideToTop] 里的 `scrollBy` 被手指滑动 / 另一段滚动打断时会抛 [CancellationException]；
+ * 如果它直接冒泡进 `LaunchedEffect` 的事件收集协程，收集就永久结束了，后面的回顶 /
+ * 自动刷新事件再没人接，表现为功能「用一次就失效」。这里只吞掉「当前协程还活着」时的
+ * 打断（说明是滚动被抢走，不是页面要销毁），页面真正销毁时的取消照常往上抛。
+ */
+internal suspend fun LazyListState.glideToTopSafely() {
+    try {
+        glideToTop()
+    } catch (c: CancellationException) {
+        if (!currentCoroutineContext().isActive) throw c
+    } catch (_: Throwable) {
+        // 回顶失败不该挡住后面的刷新。
     }
 }
 

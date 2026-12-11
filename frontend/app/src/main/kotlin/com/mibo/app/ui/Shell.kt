@@ -122,6 +122,9 @@ import com.mibo.app.data.FeedPage
 import com.mibo.app.data.FeedTabItem
 import com.mibo.app.data.FeedTabSelection
 import com.mibo.app.data.FollowGroup
+import com.mibo.app.data.MONITOR_RETRY_DELAY_MILLIS
+import com.mibo.app.data.MonitorNewPostsTracker
+import com.mibo.app.data.coerceMonitorIntervalSeconds
 import com.mibo.app.data.WEIBO_PROFILE_EDIT_URL
 import com.mibo.app.data.feedTabOptions
 import com.mibo.app.data.currentCoords
@@ -140,6 +143,7 @@ import com.mibo.app.screen.SearchFilterMenu
 import com.mibo.app.screen.SearchResultsState
 import com.mibo.app.screen.TimelineScreen
 import com.mibo.app.screen.TimelineScrollHolder
+import com.mibo.app.screen.glideToTopSafely
 import com.mibo.app.screen.dismissHistoryEditingOnTap
 import com.mibo.app.screen.rememberCoverContrast
 import com.mibo.app.screen.rememberSearchDiscoverState
@@ -202,6 +206,7 @@ import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -314,9 +319,8 @@ fun MainShell(nav: NavState) {
             App.repo.friends(cursor, force)
         }
     }
-    // 前台新微博检测：应用在前台时每隔设定秒数轻查一次关注流第一页，顶部 ID 变了就
-    // 走专用通道自动刷新（回顶刷新），不再发光提醒；在推荐等其它页时不触发，
-    // 自动刷新只针对关注页与特别关注页。游客没有关注流，不查。
+    // 前台状态：「监测新帖」循环靠它判断能不能查（循环本体在下面 feedPanelCovering 之后，
+    // 那里才拿得到当前页是哪条流）。游客没有关注流，不查。
     val lifecycleOwner = LocalLifecycleOwner.current
     var appResumed by remember { mutableStateOf(true) }
     DisposableEffect(lifecycleOwner) {
@@ -326,20 +330,6 @@ fun MainShell(nav: NavState) {
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-    LaunchedEffect(appResumed, guest, App.settings.monitorNewPosts, App.settings.monitorIntervalSeconds) {
-        if (!appResumed || guest || !App.settings.monitorNewPosts) {
-            return@LaunchedEffect
-        }
-        val intervalSeconds = App.settings.monitorIntervalSeconds
-        while (true) {
-            delay(intervalSeconds * 1_000L)
-            if (!friendsStore.loaded || friendsStore.refreshing || friendsStore.loading) continue
-            val topId = friendsStore.items.firstOrNull()?.id ?: continue
-            val page = runCatching { App.repo.friends(null, force = true) }.getOrNull() ?: continue
-            val newestId = page.items.firstOrNull()?.id ?: continue
-            if (newestId != topId) App.requestFriendsTop()
-        }
     }
     val filterStores = remember {
         mapOf(
@@ -712,6 +702,110 @@ fun MainShell(nav: NavState) {
 
     val feedPanelCovering = tab == 0 && panelMounted
 
+    // 前台监测新帖：每隔设定秒数（1..3600）轻查一次关注流第一页，有没见过的新微博就
+    // 回顶刷新当前页。只针对关注页与特别关注页：停在推荐等其它页、切到消息 / 我、打开
+    // 详情或搜索面板、退到后台时都不查也不刷，等人回到关注页再立刻补查一次；逆序浏览
+    // 开启时同样不自动刷新（同 Share），等用户自己下拉。游客没有关注流，不查。
+    //
+    // 旧实现是「循环发 SharedFlow 事件、时间线页收集事件再刷新」：事件可能因为当时没有
+    // 收集者 / 缓冲满被丢掉，收集协程也可能被回顶滚动的取消打断后永久退出，于是功能
+    // 用一次就失效；榜首 id 对不上时还会每个间隔重复刷。现在循环直接刷新当前流，一条
+    // 新帖只触发一次（判定见 MonitorNewPostsTracker），关注页还直接复用检测时拉到的
+    // 那一页落表，不再紧接着发第二次相同请求。单次检测失败只退避重试，不杀循环。
+    val specialStore = filterStores.getValue(FeedFilter.Special)
+    val currentAppResumed = rememberUpdatedState(appResumed)
+    val currentTab = rememberUpdatedState(tab)
+    val currentFeedStores = rememberUpdatedState(feedStores)
+    val currentFeedSlotKeys = rememberUpdatedState(feedSlotKeys)
+    val currentIsTopRoute = rememberUpdatedState(isTopRoute)
+    val currentFeedPanelCovering = rememberUpdatedState(feedPanelCovering)
+    LaunchedEffect(guest, App.settings.monitorNewPosts, App.settings.monitorIntervalSeconds) {
+        if (guest || !App.settings.monitorNewPosts) return@LaunchedEffect
+        val intervalMillis =
+            coerceMonitorIntervalSeconds(App.settings.monitorIntervalSeconds) * 1_000L
+        val tracker = MonitorNewPostsTracker()
+
+        // 当前正停在关注 / 特别关注页、且这条流现在能刷时返回它，否则返回 null。
+        fun eligibleStore(): FeedStore? {
+            if (!currentAppResumed.value || currentTab.value != 0 ||
+                !currentIsTopRoute.value || currentFeedPanelCovering.value
+            ) {
+                return null
+            }
+            val store = currentFeedStores.value.getOrNull(feedPager.currentPage) ?: return null
+            if (store !== followStore && store !== specialStore) return null
+            if (store.reverseActive) return null
+            if (!friendsStore.loaded || friendsStore.refreshing || friendsStore.loading) return null
+            if (store.refreshing || store.loading) return null
+            return store
+        }
+
+        var nextCheckAtMillis = System.currentTimeMillis() + intervalMillis
+        while (true) {
+            val waitMillis = nextCheckAtMillis - System.currentTimeMillis()
+            if (waitMillis > 0) {
+                // 最多睡 1 秒就醒：间隔最长 3600 秒，人中途回到关注页时不用干等一整个
+                // 间隔，到期后下一轮立刻就能查。
+                delay(waitMillis.coerceAtMost(1_000L))
+                continue
+            }
+            if (eligibleStore() == null) {
+                delay(1_000L)
+                continue
+            }
+            var deferred = false
+            var failed = false
+            try {
+                val page = App.repo.friends(null, force = true)
+                val newestId = page.items.firstOrNull()?.id
+                val visibleIds = friendsStore.items.mapTo(HashSet()) { it.id }
+                if (newestId != null &&
+                    tracker.shouldRefresh(newestId, visibleIds, System.currentTimeMillis())
+                ) {
+                    // 拉取期间用户可能已经滑走或切页：这时不刷、也不记为已处理，
+                    // 回到关注页后立刻补查，不会把这条新帖漏掉。
+                    val store = eligibleStore()
+                    if (store == null) {
+                        deferred = true
+                    } else {
+                        val slotKey = currentFeedSlotKeys.value.getOrNull(feedPager.currentPage)
+                        if (slotKey != null) {
+                            timelineScrollHolder.listStateFor(slotKey).glideToTopSafely()
+                        }
+                        val generationBefore = store.generation
+                        // 关注页直接用检测拉到的这一页；特别关注是另一条流，要自己拉。
+                        if (store === followStore) store.refresh(page) else store.refresh()
+                        if (store.generation == generationBefore && store.refreshing) {
+                            // 回顶期间另一次刷新抢先跑起来了，这次直接跟它收尾：
+                            // 不记为已处理，等它刷完再补查确认。
+                            deferred = true
+                        } else {
+                            val success =
+                                store.generation != generationBefore && store.error == null
+                            tracker.markRefreshFinished(
+                                newestId,
+                                success,
+                                System.currentTimeMillis(),
+                            )
+                            failed = !success
+                        }
+                    }
+                }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (_: Throwable) {
+                // 单次检测失败（网络抖动、风控等）不杀循环，退避后下一轮再查。
+                failed = true
+            }
+            nextCheckAtMillis = System.currentTimeMillis() + when {
+                deferred -> 0L
+                // 间隔设到 1 秒时失败也别连环撞接口，至少隔一会儿再重试。
+                failed -> maxOf(intervalMillis, MONITOR_RETRY_DELAY_MILLIS)
+                else -> intervalMillis
+            }
+        }
+    }
+
     // 右下展开钮的状态：默认展开后常驻、再点展开钮收回；设置里开了自动关闭则点任意地方收回。
     var fabExpanded by remember { mutableStateOf(false) }
 
@@ -812,7 +906,6 @@ fun MainShell(nav: NavState) {
                                     emptyTexts = feedEmptyTexts,
                                     followStore = followStore,
                                     recommendStore = recommendStore,
-                                    specialStore = filterStores.getValue(FeedFilter.Special),
                                     topInset = feedPageTopInset,
                                     onScrollOffset = { feedCollapse = it },
                                     slotKeys = feedSlotKeys,

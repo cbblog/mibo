@@ -76,6 +76,8 @@ object App {
 
     fun isRepoReady(): Boolean = ::repo.isInitialized
 
+    fun isSettingsReady(): Boolean = ::settings.isInitialized
+
     /** Coil 专用客户端：微博图床与附件域名补全 Referer/UA 及登录 cookie。 */
     val imageClient: OkHttpClient by lazy {
         OkHttpClient.Builder().addInterceptor { chain ->
@@ -178,8 +180,6 @@ object App {
     val feedTopEvents = MutableSharedFlow<Boolean>(extraBufferCapacity = 1)
     /** 只回顶不刷新：逆序浏览开启时悬浮钮的动作（滑回列表起点，不动数据）。 */
     val feedScrollTopEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
-    /** 监测新帖专用：只有关注页在看时才回顶刷新，其它页（推荐等）不打扰。 */
-    val friendsTopEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     val detailRefreshEvents = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val followEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     val profileUpdatedEvents = MutableSharedFlow<User>(extraBufferCapacity = 4)
@@ -326,10 +326,6 @@ object App {
 
     fun requestFeedScrollToTop() {
         feedScrollTopEvents.tryEmit(Unit)
-    }
-
-    fun requestFriendsTop() {
-        friendsTopEvents.tryEmit(Unit)
     }
 
     fun requestDetailRefresh(statusId: String) {

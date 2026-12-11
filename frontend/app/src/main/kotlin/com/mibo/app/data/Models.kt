@@ -1074,6 +1074,8 @@ data class Status(
  * 英文字母不分大小写。只看正文，不看作者名与话题名。
  */
 fun Status.isKeywordBlocked(): Boolean {
+    // 设置还没初始化时（单元测试、冷启动极早期）不屏蔽，也不能碰 lateinit 直接崩掉。
+    if (!com.mibo.app.App.isSettingsReady()) return false
     val settings = com.mibo.app.App.settings
     if (!settings.keywordBlockEnabled) return false
     val keywords = settings.blockedKeywords
